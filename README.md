@@ -1,0 +1,108 @@
+# MoECLIP · 逐 Patch 文本引导的高低频双专家
+
+本仓库是研究代码 ba89f12 的可迁移版本。使用 VisA 训练，MVTec AD 测试。冻结 CLIP ViT-L/14@336px，实际输入为 518×518。在第 6、12、18、24 层分别融合高频和低频 LoRA 专家。两组实验都根据当前位置与正常、异常文本原型的相似度生成文本条件，再由 MLP 决定两个专家的权重。
+
+| 运行参数 | 训练目标 |
+|---|---|
+| T2 | 图像分类和像素分割。额外记录文本 BCE，但不把它加入总损失 |
+| T3 | T2 主任务损失加 0.1 × 文本 BCE。用 14×14 区域的平均掩码监督异常文本概率，排除 CLS |
+
+两组的温度均为 0.07。推理需要产品类别，真实异常标签和掩码只用于评估。仓库含数据划分清单和分词器，不含图片、模型权重、训练结果或缓存。
+
+## 1. 准备环境
+
+建议 Linux、单张 NVIDIA GPU、Python 3.10。建议预留 24 GiB 显存及至少 150 GiB 持久化空间，另为完整数据集下载和解压留空间。以下命令从仓库根目录执行。私有仓库需先获得访问权。
+
+```bash
+git clone https://github.com/MagicalStation/moeclip-text-guided.git
+cd moeclip-text-guided
+conda create -n moeclip python=3.10 -y
+conda activate moeclip
+python -m pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
+python -m pip install -r requirements.txt
+python -m pip check
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+在 GPU 计算节点上确认最后一项为 True。原环境使用 CUDA 12.1 版 PyTorch。平台调度器用户先申请 GPU，在作业脚本里激活环境并进入仓库根目录，再执行下文的缓存、训练或测试命令。
+
+## 2. 下载预训练 checkpoint
+
+使用 [OpenAI CLIP 官方权重清单](https://github.com/openai/CLIP/blob/main/clip/clip.py) 中的 ViT-L/14@336px。文件约 891 MiB。不要换成普通 ViT-L/14。
+
+```bash
+curl -fL --retry 3 -C - -o model/ViT-L-14-336px.pt https://openaipublic.azureedge.net/clip/models/3035c92b350959924f9f00213499208652fc7ea050643e8b385c2dac08641f02/ViT-L-14-336px.pt
+sha256sum -c weight.sha256
+```
+
+无法联网时，在其他机器下载后按相同文件名放入 model/ 并校验。这个文件是冻结主干。T2/T3 的训练权重由第 5 步生成，未发布独立下载地址。如果已收到项目方提供的 moe_epoch_20.pth，可在准备好匹配的缓存后直接执行第 6 步。
+
+## 3. 下载和摆放数据集
+
+- [VisA 官方说明](https://github.com/amazon-science/spot-diff) · [VisA 原始归档](https://amazon-visual-anomaly.s3.us-west-2.amazonaws.com/VisA_20220922.tar)。保留原始 Data/Images 和 Data/Masks 结构，无需执行官方重划分脚本。
+- [MVTec AD 官方下载页](https://www.mvtec.com/research-teaching/datasets/mvtec-ad)。按页面要求下载原版 MVTec AD 全部 15 类，保留 test 和 ground_truth 目录。请遵守数据提供方的使用条件。
+
+```bash
+mkdir -p data/VisA_20220922 data/mvtec_anomaly_detection
+curl -fL --retry 3 -C - -o VisA_20220922.tar https://amazon-visual-anomaly.s3.us-west-2.amazonaws.com/VisA_20220922.tar
+tar -xf VisA_20220922.tar -C data/VisA_20220922
+# 按实际下载文件名替换下一行的归档路径
+tar -xf /path/to/mvtec_anomaly_detection.tar.xz -C data/mvtec_anomaly_detection
+```
+
+以最终路径为准。如果归档多包了一层同名目录，调整层级或创建软链接。已有数据时可设置环境变量，指向包含两个数据集目录的父目录。
+
+```text
+data/
+  VisA_20220922/candle/Data/Images/Normal/0790.JPG
+  VisA_20220922/candle/Data/Masks/Anomaly/000.png
+  mvtec_anomaly_detection/grid/test/glue/010.png
+  mvtec_anomaly_detection/grid/ground_truth/glue/010_mask.png
+```
+
+```bash
+# 数据位于其他磁盘时再启用
+# export MOE_DATA=/mnt/datasets
+bash run.sh check
+```
+
+检查覆盖权重 SHA-256、6,345 个数据文件和路由模块 CPU 测试。实际使用 2,162 张 VisA 训练图和 1,725 张 MVTec 测试图，依照 dataset/metadata 下的 full-shot.jsonl。缺失文件先检查大小写和目录层级，完整清单见 data-files.txt。
+
+如果已通过其他途径收到配套的 moeclip-assets.tar，可在仓库根目录解压该文件替代以上两项下载，再运行检查。
+
+## 4. 生成离线缓存（只做一次）
+
+```bash
+bash run.sh cache
+```
+
+调用 tools/cache_frequency_features.py。先缩放 RGB，再按固定 0.1 cycles/pixel 方形掩码分频，用冻结 ViT 提取四层特征。缓存约 94 GiB。等待 FREQUENCY_CACHE_COMPLETE，确认两个数据集均完成后再训练。中断后可重新执行。需要换盘时，在缓存、训练和测试前保持相同的 FREQUENCY_CACHE 环境变量，例如 export FREQUENCY_CACHE=/mnt/work/frequency_views。复用现有缓存时可直接指向含 config.json 的配置子目录。不要混用自适应或四频缓存。
+
+## 5. 训练并自动测试
+
+```bash
+# 可选，先用一个完整 epoch 验证流程
+EPOCHS=1 bash run.sh T2
+# 正式实验，可分别提交到两个 GPU 作业
+bash run.sh T2
+bash run.sh T3
+```
+
+run.sh 按顺序运行 train.py 和 test.py，每次创建独立的 ckpt/ 实验目录。默认 20 轮、Seed 111、Adam 学习率 5e-5、训练 batch 2、测试 batch 8、LoRA rank 8，A/B 均可训练，Balance 和 ETF 系数为零。显存不足时可设置 TRAIN_BATCH_SIZE=1 TEST_BATCH_SIZE=2，比较结果时记录变更。
+
+在 ckpt/对应实验/train_VisA_test_MVTec/ 下查看 moe_epoch_*.pth、loss_components.jsonl、test.log 和 expert_diagnostics/。脚本逐轮测试，主对比建议统一取第 20 轮。不同平台数值可能略有差异。
+
+## 6. 仅测试已有的动态文本 checkpoint
+
+```bash
+mkdir -p results/eval
+python test.py --dynamic_text --routing_type text_mlp --router_hidden_dim 256 \
+  --frequency_cache "${FREQUENCY_CACHE:-cache/frequency_views}" \
+  --model_name ViT-L-14-336 --img_size 518 --moe_r 8 --moe_lora_alpha 16 \
+  --moe_num_experts 2 --moe_top_k 2 --moe_layers 5,11,17,23 \
+  --attention_mass_threshold 1.0 --image_adapt_weight 0.1 --seg_proj_sharing_strategy shared \
+  --seed 111 --dataset MVTec --batch_size 8 --save_path results/eval \
+  --checkpoint /path/to/moe_epoch_20.pth
+```
+
+替换最后一行的文件路径。模型会验证架构、频域缓存 ID 与文本原型策略。遇到不匹配时使用生成该权重的代码、权重和缓存配置，不要跳过校验。旧拼接版和 Attention 版不适用此命令。

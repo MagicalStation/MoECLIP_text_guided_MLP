@@ -1,0 +1,17 @@
+data/
+cache/
+ckpt/
+logs/
+results/
+*.pt
+*.pth
+*.ckpt
+*.tar
+*.zip
+*.out
+*.err
+*.log
+__pycache__/
+*.pyc
+.env
+.venv/
