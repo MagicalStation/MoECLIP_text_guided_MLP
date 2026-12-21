@@ -14,8 +14,8 @@
 建议 Linux、单张 NVIDIA GPU、Python 3.10。建议预留 24 GiB 显存及至少 150 GiB 持久化空间，另为完整数据集下载和解压留空间。以下命令从仓库根目录执行。私有仓库需先获得访问权。
 
 ```bash
-git clone https://github.com/MagicalStation/moeclip-text-guided.git
-cd moeclip-text-guided
+git clone https://github.com/MagicalStation/MoECLIP_text_guided_MLP.git
+cd MoECLIP_text_guided_MLP
 conda create -n moeclip python=3.10 -y
 conda activate moeclip
 python -m pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
