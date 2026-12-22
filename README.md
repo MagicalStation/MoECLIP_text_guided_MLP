@@ -106,3 +106,27 @@ python test.py --dynamic_text --routing_type text_mlp --router_hidden_dim 256 \
 ```
 
 替换最后一行的文件路径。模型会验证架构、频域缓存 ID 与文本原型策略。遇到不匹配时使用生成该权重的代码、权重和缓存配置，不要跳过校验。旧拼接版和 Attention 版不适用此命令。
+
+## 跨服务器实验结果
+
+每台服务器在仓库根目录设置一次固定名称。同一集群的所有计算节点共用该名称。西浦已使用 XJTLU-HPC，另一台可执行
+
+```bash
+echo LAB-B > .moe-server
+```
+
+该文件已被 Git 忽略。名称按 MOE_SERVER_NAME 环境变量、.moe-server、SLURM_CLUSTER_NAME、主机名依次选取。名称以英文字母或数字开头，可包含点、下划线、短横线。
+
+按上文正常运行。test.py 每测完一个 checkpoint 就在 result_sheets/results_<服务器名>.csv 末尾追加一行，首次写入自动建表。只训练不会写入。四项指标为类别平均值，单位为百分数。筛选 epoch=20 可比较固定轮次。训练参数取自 checkpoint 同目录 train.log，空白表示未记录或不适用。每次训练使用独立输出目录，也可设置 MOE_RUN_ID 区分实验。完全相同的行不重复写入，指标有变化则保留新行。
+
+实验结束后在仓库根目录手动同步。每台机器只提交自己的 CSV，在干净的 main 分支执行以下命令。没有新结果时只需 git pull --ff-only。
+
+```bash
+sheet="result_sheets/results_$(python -c 'from result_sheet import server_name; print(server_name())').csv"
+git add -- "$sheet"
+git commit -m "Update $sheet" -- "$sheet"
+git pull --rebase origin main
+git push origin main
+```
+
+若另一台机器刚刚推送导致 push 被拒绝，再执行最后两条命令。请勿强制推送。历史记录覆盖多个模型版本，当前 run.sh 提供 T2 和 T3。

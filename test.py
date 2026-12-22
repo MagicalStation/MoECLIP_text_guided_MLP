@@ -412,6 +412,17 @@ def main():
         df.loc[len(df)] = df[numeric_cols].mean()
         df.loc[len(df) - 1, "class name"] = "Average"
         logger.info("final results:\n%s", df.to_string(index=False, justify="center"))
+        from result_sheet import record
+        if not df.iloc[:-1][numeric_cols].isna().any().any():
+            sheet = record(os.path.dirname(os.path.abspath(checkpoint_path)),
+                           args.dataset, test_epoch, df.iloc[-1][numeric_cols],
+                           options=dict(routing_type=args.routing_type,
+                                        dynamic_text=args.dynamic_text,
+                                        direct_beta=getattr(args, "direct_beta", False),
+                                        semantic_weight=checkpoint.get("semantic_weight", 0.0)))
+            logger.info("Result sheet %s", sheet)
+        else:
+            logger.warning("Incomplete metrics, skipping result sheet")
 
 
 if __name__ == "__main__":
