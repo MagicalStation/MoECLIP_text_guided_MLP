@@ -109,6 +109,25 @@ python test.py --dynamic_text --routing_type text_mlp --router_hidden_dim 256 \
 
 ## 跨服务器实验结果
 
+### 西浦历史实验对比
+
+[完整结果表](result_sheets/results_XJTLU-HPC.csv) 首次回填了 8 组实验，每组 20 轮，共 160 条记录。下表固定取第 20 轮，随机种子为 111，学习率为 0.00005。四项指标均为百分数，越高越好。请在相同训练和测试方向内比较。
+
+| 训练 → 测试 | 方法 | Pixel AUROC | Pixel AP | Image AUROC | Image AP |
+|---|---|---:|---:|---:|---:|
+| VisA → MVTec | Original Top2 | 91.29 | 45.08 | 92.69 | 96.35 |
+| VisA → MVTec | Single expert | 91.72 | 45.02 | 93.87 | 96.92 |
+| VisA → MVTec | FFT attention | 91.75 | 45.93 | 92.64 | 96.40 |
+| VisA → MVTec | T0 concat | 91.38 | 44.44 | 91.36 | 95.85 |
+| VisA → MVTec | Visual MLP | 90.89 | 45.28 | 90.94 | 95.56 |
+| VisA → MVTec | T2 dynamic | 91.55 | 45.37 | 91.28 | 95.31 |
+| VisA → MVTec | T3 supervised dynamic | 91.31 | 44.41 | 90.88 | 95.18 |
+| MVTec → VisA | Original Top2 | 94.67 | 23.77 | 82.36 | 85.02 |
+
+这张摘要表只展示首次回填的实验。后续测试自动更新各服务器的 CSV，README 摘要保持不变。
+
+### 设置服务器名称
+
 每台服务器在仓库根目录设置一次固定名称。同一集群的所有计算节点共用该名称。西浦已使用 XJTLU-HPC，另一台可执行
 
 ```bash
@@ -117,9 +136,15 @@ echo LAB-B > .moe-server
 
 该文件已被 Git 忽略。名称按 MOE_SERVER_NAME 环境变量、.moe-server、SLURM_CLUSTER_NAME、主机名依次选取。名称以英文字母或数字开头，可包含点、下划线、短横线。
 
-按上文正常运行。test.py 每测完一个 checkpoint 就在 result_sheets/results_<服务器名>.csv 末尾追加一行，首次写入自动建表。只训练不会写入。四项指标为类别平均值，单位为百分数。筛选 epoch=20 可比较固定轮次。训练参数取自 checkpoint 同目录 train.log，空白表示未记录或不适用。每次训练使用独立输出目录，也可设置 MOE_RUN_ID 区分实验。完全相同的行不重复写入，指标有变化则保留新行。
+西浦写入 `result_sheets/results_XJTLU-HPC.csv`。按上面的示例配置后，另一台服务器首次完成测试时会创建 `result_sheets/results_LAB-B.csv`。无需提前创建空表。
 
-实验结束后在仓库根目录手动同步。每台机器只提交自己的 CSV，在干净的 main 分支执行以下命令。没有新结果时只需 git pull --ff-only。
+### 自动记录与去重
+
+[记录代码](result_sheet.py) 使用文件锁协调同一服务器上的并发写入。`test.py` 每测完一个 checkpoint 就在 result_sheets/results_<服务器名>.csv 末尾追加一行，首次写入自动建表。只训练不会写入。四项指标为类别平均值，单位为百分数。筛选 epoch=20 可比较固定轮次。训练参数取自 checkpoint 同目录 train.log，空白表示未记录或不适用。每次训练使用独立输出目录，也可设置 MOE_RUN_ID 区分实验。完全相同的行不重复写入，指标有变化则保留新行。
+
+### 手动同步到 GitHub
+
+测试程序只写本地结果表。实验结束后在仓库根目录手动同步。每台机器只提交自己的 CSV，在干净的 main 分支执行以下命令。没有新结果时只需 git pull --ff-only。
 
 ```bash
 sheet="result_sheets/results_$(python -c 'from result_sheet import server_name; print(server_name())').csv"
