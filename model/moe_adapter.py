@@ -127,10 +127,10 @@ class FrequencyExpertAttention(nn.Module):
         self.experts=nn.ModuleList([SimpleLoraExpert(d_model,d_model,config,
             weight=(matrices[i] if use_fofs else None,None)) for i in range(config.num_experts_)])
 
-    def configure_text_router(self,hidden_dim=256):
+    def configure_text_router(self,hidden_dim=256,condition_dim=None):
         from .text_guided_router import TextGuidedRouter
         if len(self.experts)!=2:raise ValueError('Text-guided routing currently supports high/low dual experts only')
-        self.router=TextGuidedRouter(self.d_model,hidden_dim)
+        self.router=TextGuidedRouter(self.d_model,hidden_dim,condition_dim)
         del self.attention
         self.routing_type='text_mlp'
 
@@ -186,6 +186,7 @@ class MoECLIP(nn.Module):
         routing_type: str = "attention",
         router_hidden_dim: int = 256,
         dynamic_text=False,
+        direct_beta=False,
         attention_heads: int = 1,
         attention_mass_threshold: float = 1.0,
         fusion_mode: str = "norm_blend",
@@ -204,6 +205,9 @@ class MoECLIP(nn.Module):
         if routing_type=='text_mlp' and moe_num_experts!=2:raise ValueError('Text router requires high/low dual experts')
         if router_hidden_dim<1:raise ValueError('Router hidden dimension must be positive')
         self.routing_type=routing_type
+        if direct_beta and not dynamic_text:
+            raise ValueError('direct_beta requires dynamic_text')
+        self.direct_beta=direct_beta
         self.dynamic_text=dynamic_text
         if dynamic_text and (routing_type!='text_mlp' or seg_proj_sharing_strategy!='shared'):
             raise ValueError('Dynamic text requires text_mlp with shared segmentation projections')
@@ -293,10 +297,15 @@ class MoECLIP(nn.Module):
             if dynamic_text:
                 self.architecture='moeclip_patch_text_v1'
                 self.router_config.update(temperature=0.07,visual_projection='shared_seg',dynamic_text=True)
-                self.image_adapter['router_text_projection']=nn.Sequential(
-                    nn.Linear(self.router_text_dim,d_model,bias=False),nn.LayerNorm(d_model))
+                if direct_beta:
+                    del self.image_adapter['router_text_projection']
+                    self.architecture='moeclip_direct_beta_v1'
+                    self.router_config.update(shared_text_projection=False,condition='normal_abnormal_probabilities')
+                else:
+                    self.image_adapter['router_text_projection']=nn.Sequential(
+                        nn.Linear(self.router_text_dim,d_model,bias=False),nn.LayerNorm(d_model))
             for layer in self.image_adapter['moe_adapters']:
-                layer.configure_text_router(router_hidden_dim)
+                layer.configure_text_router(router_hidden_dim,2 if direct_beta else None)
 
         
     @staticmethod
@@ -410,8 +419,12 @@ class MoECLIP(nn.Module):
                     scores=torch.bmm(F.normalize(visual.float(),dim=-1),prototypes.transpose(1,2))/self.router_config['temperature']
                     if self.training:
                         self.semantic_logits.append(scores[:,1:,1]-scores[:,1:,0])
-                    local=torch.bmm(scores.softmax(-1),prototypes)
-                    projected_text=self.image_adapter['router_text_projection'](local).transpose(0,1)
+                    beta=scores.softmax(-1)
+                    if self.direct_beta:
+                        projected_text=beta.transpose(0,1)
+                    else:
+                        local=torch.bmm(beta,prototypes)
+                        projected_text=self.image_adapter['router_text_projection'](local).transpose(0,1)
                 
                 moe_output, moe_lb_loss, all_expert_outputs, selected_experts = \
                     self.image_adapter["moe_adapters"][moe_idx](

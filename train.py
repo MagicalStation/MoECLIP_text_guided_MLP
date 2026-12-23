@@ -262,6 +262,7 @@ def main():
     parser.add_argument('--routing_type',choices=['attention','text_mlp'],default='attention')
     parser.add_argument('--router_hidden_dim',type=int,default=256)
     parser.add_argument('--router_text_cache',default='cache/router_text')
+    parser.add_argument('--direct_beta',action='store_true')
     parser.add_argument('--dynamic_text',action='store_true')
     parser.add_argument('--semantic_weight',type=float,default=0.)
     args = parser.parse_args()
@@ -320,7 +321,7 @@ def main():
 
     model = MoECLIP( 
         clip_model=clip_model,
-        dynamic_text=args.dynamic_text,routing_type=args.routing_type,router_hidden_dim=args.router_hidden_dim,
+        direct_beta=args.direct_beta,dynamic_text=args.dynamic_text,routing_type=args.routing_type,router_hidden_dim=args.router_hidden_dim,
         frequency_band_names=cache_store.band_names,
         attention_mass_threshold=args.attention_mass_threshold,
         use_paa=args.no_use_paa,

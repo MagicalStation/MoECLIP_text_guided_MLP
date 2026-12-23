@@ -11,9 +11,11 @@ test_batch="${TEST_BATCH_SIZE:-8}"
 case "${1:-}" in
  check) sha256sum -c weight.sha256; python check_data.py; python tests/check_text_router.py; exit ;;
  cache) python tools/cache_frequency_features.py --output "$frequency_cache" --batch-size 2; exit ;;
+ T7-A) exec bash t7a/run.sh ;;
+ T4) weight=0 ;;
  T2) weight=0 ;;
  T3) weight=0.1 ;;
- *) echo 'Usage: bash run.sh check|cache|T2|T3'; exit 2 ;;
+ *) echo 'Usage: bash run.sh check|cache|T2|T3|T4|T7-A'; exit 2 ;;
 esac
 save_root="$PWD/ckpt/${1}_seed${seed}_$(date +%Y%m%d_%H%M%S)"
 model_args=(--dynamic_text --routing_type text_mlp --router_hidden_dim 256 --frequency_cache "$frequency_cache" --attention_mass_threshold 1.0 --model_name ViT-L-14-336 --img_size 518
@@ -21,6 +23,7 @@ model_args=(--dynamic_text --routing_type text_mlp --router_hidden_dim 256 --fre
     --moe_layers 5,11,17,23 --image_adapt_weight 0.1
     --seg_proj_sharing_strategy shared --seed "$seed")
 
+if [[ "$1" == T4 ]]; then model_args+=(--direct_beta); fi
 source_dataset=VisA
 target_dataset=MVTec
 save_path="$save_root/train_${source_dataset}_test_${target_dataset}"

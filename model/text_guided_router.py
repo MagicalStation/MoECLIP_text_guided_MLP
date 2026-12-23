@@ -17,14 +17,15 @@ class TextPrototypeProjection(nn.Module):
         return self.norm(self.projection(pairs.reshape(len(pairs),2*self.text_dim)))
 
 class TextGuidedRouter(nn.Module):
-    def __init__(self,visual_dim,hidden_dim=256):
+    def __init__(self,visual_dim,hidden_dim=256,condition_dim=None):
         super().__init__()
         self.visual_dim=visual_dim
+        self.condition_dim=condition_dim or visual_dim
         self.visual_norm=nn.LayerNorm(visual_dim)
-        self.mlp=nn.Sequential(nn.Linear(2*visual_dim,hidden_dim),nn.GELU(),nn.Linear(hidden_dim,2))
+        self.mlp=nn.Sequential(nn.Linear(visual_dim+self.condition_dim,hidden_dim),nn.GELU(),nn.Linear(hidden_dim,2))
     def forward(self,visual,projected_text,expert_outputs):
         length,batch,dim=visual.shape
-        if dim!=self.visual_dim or projected_text.shape not in ((batch,dim),(length,batch,dim)) or expert_outputs.shape!=(length*batch,2,dim):
+        if dim!=self.visual_dim or projected_text.shape not in ((batch,self.condition_dim),(length,batch,self.condition_dim)) or expert_outputs.shape!=(length*batch,2,dim):
             raise ValueError('Router visual/text/expert shapes are incompatible')
         text=projected_text if projected_text.ndim==3 else projected_text.unsqueeze(0).expand(length,-1,-1)
         joint=torch.cat((self.visual_norm(visual),text),dim=-1)
