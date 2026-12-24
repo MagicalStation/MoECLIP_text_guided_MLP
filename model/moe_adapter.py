@@ -6,6 +6,7 @@ from .adapter_modules import SimpleAdapter, SimpleProj, SimpleLoRA, ConvAdapterP
 from .config import LoraConfig, MixLoraConfig
 from typing import Dict, Optional, Tuple, List
 import math
+from tools.frequency_cache import EXPERT_ORDERS, THREE_BANDS
 from .expert_attention import ExpertOutputAttention, fuse_expert_features
 
 def etf_loss(
@@ -108,15 +109,22 @@ class SimpleLoraExpert(nn.Module):
         lora_output = self.get_lora_output(hidden_states)
         return lora_output
     
+def expert_order(count, names=None):
+    defaults = {2: ['high','low'], 3: THREE_BANDS, 4: ['band1','band2','band3','band4']}
+    order = defaults[count] if names is None else list(names)
+    if order != defaults[count] and not (count == 4 and order == EXPERT_ORDERS['S2']):
+        raise ValueError('Invalid band/expert order')
+    return list(order)
+
+
 class FrequencyExpertAttention(nn.Module):
     """One expert per ordered frequency branch; no router."""
     def __init__(self,d_model,config,use_fofs=True,attention_heads=1,attention_mass_threshold=1.0,branch_names=None):
         super().__init__()
-        if config.num_experts_ not in (2,4) or attention_heads!=1 or attention_mass_threshold!=1.0:
-            raise ValueError('FFT requires 2 or 4 experts and dense single-head attention')
+        if config.num_experts_ not in (2,3,4) or attention_heads!=1 or attention_mass_threshold!=1.0:
+            raise ValueError('FFT requires 2, 3 or 4 experts and dense single-head attention')
         self.config,self.d_model=config,d_model
-        self.branch_names=branch_names or (['high','low'] if config.num_experts_==2 else ['band1','band2','band3','band4'])
-        if len(self.branch_names)!=config.num_experts_:raise ValueError('Expert/branch count mismatch')
+        self.branch_names = expert_order(config.num_experts_, branch_names)
         self.attention=ExpertOutputAttention(d_model,attention_dim=64,num_heads=1,attention_mass_threshold=1.0)
         matrices=[]
         if use_fofs:
@@ -137,9 +145,14 @@ class FrequencyExpertAttention(nn.Module):
     def forward(self,hidden_states,*frequency_inputs,text_features=None):
         length,batch,dim=hidden_states.shape
         original=hidden_states.reshape(-1,dim)
+        # The S2 original expert sees this block's live state (including CLS).
+        # Gradients can flow back through earlier MoE layers, never into the cache.
+        frequency_inputs = tuple(features.detach() for features in frequency_inputs)
+        if self.branch_names[0] == 'original':
+            frequency_inputs = (hidden_states, *frequency_inputs)
         if len(frequency_inputs)!=len(self.experts) or any(f.shape!=hidden_states.shape for f in frequency_inputs):
             raise ValueError('One matching [tokens,batch,channels] input is required per frequency expert')
-        candidates=torch.stack([expert(features.detach().reshape(-1,dim).to(original))
+        candidates=torch.stack([expert(features.reshape(-1,dim).to(original))
                                 for expert,features in zip(self.experts,frequency_inputs)],dim=1)
         if getattr(self,'routing_type','attention')=='text_mlp':
             if text_features is None:raise ValueError('Projected text condition is required')
@@ -196,11 +209,11 @@ class MoECLIP(nn.Module):
         **kwargs,
     ):
         super().__init__()
-        if moe_num_experts not in (2,4) or moe_top_k!=moe_num_experts or attention_heads!=1 or attention_mass_threshold!=1.0:
+        if moe_num_experts not in (2,3,4) or moe_top_k!=moe_num_experts or attention_heads!=1 or attention_mass_threshold!=1.0:
             raise ValueError('FFT requires all configured experts and single-head attention; no Top-k routing')
         if fusion_mode!='norm_blend':raise ValueError('FFT architecture requires original norm_blend fusion')
-        self.frequency_band_names=frequency_band_names or (['high','low'] if moe_num_experts==2 else ['band1','band2','band3','band4'])
-        if self.frequency_band_names not in (['high','low'],['band1','band2','band3','band4']) or len(self.frequency_band_names)!=moe_num_experts:raise ValueError('Invalid band/expert order')
+        self.frequency_band_names = expert_order(moe_num_experts, frequency_band_names)
+        self.cached_band_names = [name for name in self.frequency_band_names if name != 'original']
         if routing_type not in ('attention','text_mlp'):raise ValueError('Unsupported routing type')
         if routing_type=='text_mlp' and moe_num_experts!=2:raise ValueError('Text router requires high/low dual experts')
         if router_hidden_dim<1:raise ValueError('Router hidden dimension must be positive')
@@ -217,6 +230,10 @@ class MoECLIP(nn.Module):
         self.router_config={'hidden_dim':router_hidden_dim,'text_dim':self.router_text_dim,'visual_dim':clip_model.visual.conv1.out_channels,
                             'state_order':['normal','abnormal'],'shared_text_projection':True} if routing_type=='text_mlp' else None
         self.architecture='moeclip_fft_text_router_v1' if routing_type=='text_mlp' else ('moeclip_fft_v1' if moe_num_experts==2 else 'moeclip_fft_fourband_v2')
+        if self.frequency_band_names == EXPERT_ORDERS['S1']:
+            self.architecture = 'moeclip_fft_threeband_v1'
+        elif self.frequency_band_names == EXPERT_ORDERS['S2']:
+            self.architecture = 'moeclip_fft_original_threeband_v1'
         self.frequency_cache_config_id=None
         self.frequency_cache_config=None
         self.clipmodel = clip_model
@@ -379,10 +396,10 @@ class MoECLIP(nn.Module):
                 prototypes=F.normalize(router_text.detach().float(),dim=-1)
             else:
                 projected_text=self.image_adapter["router_text_projection"](router_text)
-        if not isinstance(frequency_features,dict) or set(frequency_features)!=set(self.frequency_band_names):
-            raise ValueError('frequency_features must contain cached high/low tensors [batch,4,tokens,1024]')
+        if not isinstance(frequency_features,dict) or set(frequency_features)!=set(self.cached_band_names):
+            raise ValueError(f'Expected cached features for {self.cached_band_names} only')
         expected=(x.shape[0],4,self.image_encoder.positional_embedding.shape[0],1024)
-        for branch in self.frequency_band_names:
+        for branch in self.cached_band_names:
             if tuple(frequency_features[branch].shape)!=expected:raise ValueError(f'Invalid {branch} feature shape; expected {expected}')
         x = self.image_encoder.conv1(x)
         x = x.reshape(x.shape[0], x.shape[1], -1)
@@ -428,7 +445,7 @@ class MoECLIP(nn.Module):
                 
                 moe_output, moe_lb_loss, all_expert_outputs, selected_experts = \
                     self.image_adapter["moe_adapters"][moe_idx](
-                        x,*(frequency_features[branch][:,moe_idx].permute(1,0,2) for branch in self.frequency_band_names),text_features=projected_text)
+                        x,*(frequency_features[branch][:,moe_idx].permute(1,0,2) for branch in self.cached_band_names),text_features=projected_text)
                 
                 if self.training and all_expert_outputs is not None and getattr(self,'etf_loss_lambda',0.01)>0:
                     moe_etf_l = etf_loss(all_expert_outputs)

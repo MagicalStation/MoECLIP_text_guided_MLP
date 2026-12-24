@@ -45,7 +45,9 @@ def record(folder, dataset, epoch, scores, method=None, options=None):
     cfg = dict(options or {})
     cfg.update(training_args(folder))
     if not method:
-        if cfg.get('direct_beta'):
+        if cfg.get('frequency_setting') in ('S1', 'S2'):
+            method = {'S1': 'S1 three-band attention', 'S2': 'S2 original + three-band attention'}[cfg['frequency_setting']]
+        elif cfg.get('direct_beta'):
             method = 'T4 direct beta'
         elif cfg.get('dynamic_text'):
             method = 'T3 supervised dynamic' if cfg.get('semantic_weight') else 'T2 dynamic'

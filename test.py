@@ -1,5 +1,5 @@
 from tools.text_router_features import prepare_router_text
-from dataset.frequency import FrequencyCacheStore, CachedFrequencyDataset
+from dataset.frequency import cache_from_args, CachedFrequencyDataset
 from model.expert_diagnostics import start_expert_diagnostics, finish_expert_diagnostics
 import os
 import argparse
@@ -196,6 +196,8 @@ def main():
     parser.add_argument('--diagnostics_interval',type=int,default=50)
     parser.add_argument('--no_expert_diagnostics',action='store_true')
     parser.add_argument('--attention_mass_threshold',type=float,default=1.0,help='FFT architecture fixes this at 1; all experts included')
+    parser.add_argument('--frequency_setting', choices=['S1','S2'], help='Three bands, optionally with a live original-image expert')
+    parser.add_argument('--fourband_cache', help='Join band1/2 from this cache with high from the dual --frequency_cache')
     parser.add_argument('--frequency_cache',required=True)
     parser.add_argument('--allow_partial_cache',action='store_true',help='Smoke tests only')
     parser.add_argument('--data_workers',type=int,default=2)
@@ -205,13 +207,13 @@ def main():
     parser.add_argument('--direct_beta',action='store_true')
     parser.add_argument('--dynamic_text',action='store_true')
     args = parser.parse_args()
-    if args.moe_num_experts not in (2,4) or args.moe_top_k!=args.moe_num_experts or args.attention_mass_threshold!=1.:parser.error('FFT requires dense attention over all configured frequency experts')
+    if args.moe_num_experts not in (2,3,4) or args.moe_top_k!=args.moe_num_experts or args.attention_mass_threshold!=1.:parser.error('FFT requires dense attention over all configured frequency experts')
     if args.data_workers<0:parser.error('data_workers must be nonnegative')
     if not 0 < args.attention_mass_threshold <= 1:parser.error('attention_mass_threshold must be in (0, 1]')
     if args.diagnostics_interval<1:parser.error('diagnostics_interval must be positive')
     # ========================================================
     setup_seed(args.seed)
-    cache_store=FrequencyCacheStore(args.frequency_cache,args.img_size,args.allow_partial_cache)
+    cache_store=cache_from_args(args)
     if len(cache_store.band_names)!=args.moe_num_experts:parser.error('Cache band count does not match expert count')
     # check save_path and setting logger
     os.makedirs(args.save_path, exist_ok=True)
@@ -310,6 +312,8 @@ def main():
             model.image_adapter.load_state_dict(checkpoint["image_adapter"])
 
         test_epoch = checkpoint["epoch"]
+        from route_audit import RouteAudit
+        route_audit = RouteAudit(model, args, test_epoch, checkpoint_path)
         logger.info("-----------------------------------------------")
         logger.info(f"Successfully loaded model from epoch {test_epoch} from {checkpoint_path}")
         logger.info("-----------------------------------------------")
@@ -356,7 +360,7 @@ def main():
 
             # ========================================================
             # testing
-            with torch.no_grad():
+            with torch.no_grad(), route_audit.capture():
                 class_text_embeddings = text_embeddings[class_name]
                 masks, labels, preds, preds_image, file_names, results = get_predictions(
                     model=model,
@@ -368,6 +372,7 @@ def main():
                 )
             # ========================================================
             finish_expert_diagnostics(model)
+            route_audit.category(class_name, masks, labels, file_names)
             variant_indices = group_indices_by_variant(file_names)
             if args.visualize:
                 if args.dataset == "DTD-Synthetic" and len(variant_indices) > 1:
@@ -409,6 +414,7 @@ def main():
                     domain=DOMAINS[args.dataset],
                 )
                 df.loc[len(df)] = Series(class_result_dict)
+        route_audit.finish(logger)
         numeric_cols = ["pixel AUC", "pixel AP", "image AUC", "image AP"]
         df.loc[len(df)] = df[numeric_cols].mean()
         df.loc[len(df) - 1, "class name"] = "Average"
@@ -417,7 +423,7 @@ def main():
         if not df.iloc[:-1][numeric_cols].isna().any().any():
             sheet = record(os.path.dirname(os.path.abspath(checkpoint_path)),
                            args.dataset, test_epoch, df.iloc[-1][numeric_cols],
-                           options=dict(routing_type=args.routing_type,
+                           options=dict(routing_type=args.routing_type, frequency_setting=args.frequency_setting,
                                         dynamic_text=args.dynamic_text,
                                         direct_beta=getattr(args, "direct_beta", False),
                                         semantic_weight=checkpoint.get("semantic_weight", 0.0)))

@@ -1,0 +1,6 @@
+# Matched routing diagnostic
+Standard test.py writes route_discrimination/<dataset>/<checkpoint stem> under the test output directory. No training or model selection uses these files. This is a post-hoc diagnostic using labeled test controls, not a deployment score.
+
+For each defect patch compare its final expert mixture with the mixture from a held-out normal image of the same class at the same grid coordinate. Both distances use the mean mixture from the remaining normal images at this coordinate. Repeat with every control held out. TV(p,q) = sum(abs(p-q))/2. win_pct counts a win if the defect distance is greater, half for ties within 1e-7. A score of 50 means parity. excess_tv is the mean difference of those distances. delta_k is the signed change for expert k in order (zero-based). Heads are averaged after selection. CLS is excluded.
+
+Within each image weight patches by the fraction covered by the resized GT mask. Then equally average images within class and classes within layer. The macro row equally averages layers. images.csv and categories.csv contain the breakdown, summary.csv the layer scores, skipped.csv lists missing controls and empty masks. At least two normal images are needed. This assumes spatial correspondence without registration. A routing difference may reflect pose or texture and does not prove detection utility.

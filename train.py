@@ -1,5 +1,5 @@
 from tools.text_router_features import prepare_router_text
-from dataset.frequency import FrequencyCacheStore, CachedFrequencyDataset
+from dataset.frequency import cache_from_args, CachedFrequencyDataset
 import json
 from model.expert_diagnostics import start_expert_diagnostics, finish_expert_diagnostics
 import os
@@ -255,10 +255,12 @@ def main():
     parser.add_argument('--diagnostics_interval',type=int,default=50)
     parser.add_argument('--no_expert_diagnostics',action='store_true')
     parser.add_argument('--attention_mass_threshold',type=float,default=1.0,help='FFT architecture fixes this compatibility argument at 1: all experts included')
+    parser.add_argument('--frequency_setting', choices=['S1','S2'], help='Three bands, optionally with a live original-image expert')
+    parser.add_argument('--fourband_cache', help='Join band1/2 from this cache with high from the dual --frequency_cache')
     parser.add_argument('--frequency_cache',required=True,help='Frozen frequency cache configuration directory, or parent containing exactly one configuration')
     parser.add_argument('--allow_partial_cache',action='store_true',help='Smoke tests only')
     parser.add_argument('--data_workers',type=int,default=2)
-    parser.add_argument('--train_lora_a',action='store_true',help='Train both full-width A matrices, retaining orthogonal initialization')
+    parser.add_argument('--train_lora_a',action='store_true',help='Train all full-width A matrices, retaining orthogonal initialization')
     parser.add_argument('--routing_type',choices=['attention','text_mlp'],default='attention')
     parser.add_argument('--router_hidden_dim',type=int,default=256)
     parser.add_argument('--router_text_cache',default='cache/router_text')
@@ -268,7 +270,7 @@ def main():
     args = parser.parse_args()
     if not np.isfinite(args.semantic_weight) or args.semantic_weight<0 or (args.semantic_weight and not args.dynamic_text):
         parser.error('semantic_weight requires dynamic text and a finite nonnegative value')
-    if args.moe_num_experts not in (2,4) or args.moe_top_k!=args.moe_num_experts or args.attention_mass_threshold!=1.:parser.error('FFT uses all configured frequency experts without sparse routing')
+    if args.moe_num_experts not in (2,3,4) or args.moe_top_k!=args.moe_num_experts or args.attention_mass_threshold!=1.:parser.error('FFT uses all configured frequency experts without sparse routing')
     if args.data_workers<0:parser.error('data_workers must be nonnegative')
     if not 0 < args.attention_mass_threshold <= 1:parser.error('attention_mass_threshold must be in (0, 1]')
     if not np.isfinite(args.balance_loss_lambda) or args.balance_loss_lambda<0:parser.error("balance_loss_lambda must be finite and nonnegative")
@@ -276,7 +278,7 @@ def main():
     # ========================================================
 
     setup_seed(args.seed)
-    cache_store=FrequencyCacheStore(args.frequency_cache,args.img_size,args.allow_partial_cache)
+    cache_store=cache_from_args(args)
     if len(cache_store.band_names)!=args.moe_num_experts:parser.error('Cache band count does not match expert count')
 
     os.makedirs(args.save_path, exist_ok=True)

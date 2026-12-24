@@ -15,6 +15,21 @@ def sha256_file(path):
 
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
+THREE_BANDS = ['band1', 'band2', 'high']
+EXPERT_ORDERS = {'S1': THREE_BANDS, 'S2': ['original', *THREE_BANDS]}
+
+
+def three_frequency_bands(images):
+    """S1/S2, square radius in cycles/pixel. Filter before the nonlinear ViT."""
+    if images.shape[-2:] != (518, 518):
+        raise ValueError('S1/S2 require the 518 x 518 grid')
+    inner, middle = square_band_masks(518, 518, device=images.device)[:2]
+    masks = (inner, middle, ~(inner | middle))
+    spectrum = torch.fft.fft2(images.float(), dim=(-2, -1))
+    return {name: torch.fft.ifft2(spectrum * mask, dim=(-2, -1)).real + offset
+            for name, mask, offset in zip(THREE_BANDS, masks, (0, .5, .5))}
+
+
 def frequency_views(images,cutoff=0.1):
     """Square mask in cycles/pixel. high_input=0.5+signed high residual.
 
@@ -80,15 +95,21 @@ def atomic_save(payload,path):
     temporary=path.with_name(path.name+f'.{os.getpid()}.tmp')
     torch.save(payload,temporary);os.replace(temporary,path)
 
-def load_cached(path,expected_config_id=None,expected_source_sha256=None):
-    payload=torch.load(path,map_location='cpu')
-    if payload.get('schema') not in ('frequency_cache_v1','frequency_cache_fourband_v2'):raise ValueError('Unknown cache schema')
-    branches=['high','low'] if payload['schema']=='frequency_cache_v1' else ['band1','band2','band3','band4']
+def load_cached(path,expected_config_id=None,expected_source_sha256=None,*,selected=None):
+    # Only fault in the requested tensor pages when reusing larger cache files.
+    payload=torch.load(path,map_location='cpu',mmap=selected is not None)
+    orders = {'frequency_cache_v1': ['high','low'],
+              'frequency_cache_fourband_v2': ['band1','band2','band3','band4'],
+              'frequency_cache_threeband_v1': THREE_BANDS}
+    branches = orders.get(payload.get('schema'))
+    if branches is None:raise ValueError('Unknown cache schema')
+    if selected is not None and not set(selected).issubset(branches):
+        raise ValueError('Requested bands missing from cache')
     if payload.get('band_names',branches)!=branches:raise ValueError('Cache band order mismatch')
     if expected_config_id and payload['config_id']!=expected_config_id:raise ValueError('Cache configuration mismatch')
     if expected_source_sha256 and payload['source_sha256']!=expected_source_sha256:raise ValueError('Source image changed')
     layers=payload['layers'];expected=(len(layers),(payload['image_size']//14)**2+1,1024)
-    for branch in branches:
+    for branch in (branches if selected is None else selected):
         features=payload[branch]['tokens']
         if tuple(features.shape)!=expected or not torch.isfinite(features).all():raise ValueError('Invalid cached features')
     return payload

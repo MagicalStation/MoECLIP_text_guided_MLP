@@ -1,4 +1,6 @@
-# MoECLIP · 逐 Patch 文本引导的高低频双专家
+# MoECLIP · 频带专家注意力与文本引导路由
+
+S1、S2 使用三频带注意力。见下方的 [S1 和 S2 运行方法](#s12)。
 
 本仓库是研究代码 ba89f12 的可迁移版本。使用 VisA 训练，MVTec AD 测试。冻结 CLIP ViT-L/14@336px，实际输入为 518×518。在第 6、12、18、24 层分别融合高频和低频 LoRA 专家。T2、T3 和 T4 都根据当前位置与正常、异常文本原型的相似度生成文本条件，再由 MLP 决定两个专家的权重。
 
@@ -10,6 +12,65 @@
 | T7-A | 使用八个人工属性的 Softmax 权重直接引导双专家，关闭类别先验和额外语义监督 |
 
 四组的温度均为 0.07。推理需要产品类别，真实异常标签和掩码只用于评估。仓库含数据划分清单和分词器，不含图片、模型权重、训练结果或缓存。
+
+<a id="s12"></a>
+## S1 和 S2 运行方法
+
+| 设置 | 每层专家，顺序与诊断输出一致 | 研究问题 |
+|---|---|---|
+| S1 | band1、band2、high | 将原四段中的两段高频在 FFT 域合并后，图像级表现如何变化？ |
+| S2 | original、band1、band2、high | 加入原图主干专家能否改善图像级表现，同时保留像素级表现？ |
+
+以 518×518 图像的方形频率半径 `max(abs(fx), abs(fy))` 划分。第一段小于 0.05，第二段从 0.05 到小于 0.10，第三段从 0.10 到 0.50，单位为 cycles/pixel。第二、三段的有符号逆变换结果加 0.5 后输入冻结 ViT。第三段由整段频谱一次逆变换得到，不能直接相加两个频带的 ViT 特征。518 点网格上没有恰好等于 0.10 的频点。
+
+S2 的 original 在第 6、12、18、24 层直接读取当前 block 输出，包含 CLS 和 patch。深层特征包含之前 MoE 的影响。original 有独立可训练的 LoRA，与三个频带专家共享同一次 softmax，无需额外跑一遍 ViT。两组均以当前主干为 Q、专家输出为 K/V，单头 Q/K 为 64 维，V 为原始 1024 维。所有专家都参与，融合前将注意力输出范数对齐到主干，再按主干 0.9 和专家 0.1 加权。两组均关闭文本路由、balance、ETF 和额外语义监督。任务本身保留 CLIP 图文匹配。
+
+默认在 VisA 上训练 20 轮，随后逐轮在 MVTec AD 测试。学习率 5e-5，seed 111，训练和测试 batch 分别为 2 和 8，LoRA rank 8、alpha 16，A 和 B 都可训练。可通过 `EPOCHS`、`SEED`、`TRAIN_BATCH_SIZE` 和 `TEST_BATCH_SIZE` 覆盖。S2 多一个专家，比较时应考虑增加的参数量。
+
+### 已有双频带和四频带缓存的 XJTLU HPC
+
+在仓库根目录执行以下命令，默认申请一张 gpua800，两个数组任务依次运行。脚本自动查找原 HPC 的数据、moeclip 环境和两套缓存。在没有显式配置且没有本地三频带缓存目录时，复用四频带的 band1、band2 和双频带的 high。
+
+```bash
+sbatch --array=1-2%1 slurm/s12.sbatch
+```
+
+也可单独提交，避免与数组任务重复提交。
+
+```bash
+sbatch --job-name=fft_S1 slurm/s12.sbatch S1
+sbatch --job-name=fft_S2 slurm/s12.sbatch S2
+```
+
+### 新平台
+
+完成下文第 1 至 3 步。在 GPU 节点执行以下命令即可，两组共用一份新缓存，缓存本身约 140 GiB。预留额外空间存放数据、权重和日志。只运行 S1/S2 时可以跳过后面的双频带缓存和 T 系列命令。
+
+```bash
+export MOE_SERVER_NAME=LabGPU  # 改为平台固定名称
+export MOE_DATA=/path/to/datasets
+export THREEBAND_CACHE="$PWD/cache/threeband_005_010"
+bash run.sh check
+bash run.sh cache3
+python tests/check_s12.py --cache
+bash run.sh S1
+bash run.sh S2
+```
+
+在其他 Slurm 集群，先按实际集群修改脚本的分区、QoS、GPU 和时限。可用 `export MOECLIP_ENV="$CONDA_PREFIX"` 指定已激活的 Python 环境目录。保留上面的数据和缓存环境变量，使用以下命令替代直接运行缓存和训练的命令。
+
+```bash
+cache_job=$(sbatch --parsable slurm/s12.sbatch cache3)
+sbatch --dependency=afterok:${cache_job%%;*} --array=1-2%1 slurm/s12.sbatch
+```
+
+已有两套缓存时，可以取消设置 `THREEBAND_CACHE`，分别指定 `FREQUENCY_CACHE` 为截止值 0.10 的双频带目录、`FOURBAND_CACHE` 为分界点 0.05、0.10、0.20 的四频带目录。每个目录应含 config.json 或唯一配置子目录。脚本校验缓存配置、样本路径和图像哈希。测试已有 checkpoint 时需使用训练时的缓存配置，原生三频带与组合缓存的配置 ID 不同。
+
+### 检查与结果
+
+- `python tests/check_s12.py` 在 CPU 用简化主干检查频带重建、四层专家输入、梯度、诊断和 checkpoint 兼容性。`--cache` 额外核对两个数据集的完整索引并各读取一个真实样本。
+- 作业输出为 `fft_s12_<jobid>.out` 和 `.err`。训练目录为 `ckpt/S1_seed*/train_VisA_test_MVTec/` 或 `ckpt/S2_seed*/train_VisA_test_MVTec/`。每轮的图像和像素 AUROC、AP 写入对应服务器的结果表。
+- `expert_diagnostics/` 保存注意力权重、熵、专家范数与余弦相似度。全专家模式下选择率固定为 100%，比较使用情况请看平均权重和 Top-1 占比。`route_discrimination/` 包含 [同类同位置路由区分度](ROUTE_AUDIT.md)，掩码仅用于测试后统计。
 
 ## 1. 准备环境
 

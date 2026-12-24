@@ -30,8 +30,8 @@ class ExpertOutputAttention(nn.Module):
         logits=(q.unsqueeze(2)*k).sum(-1)/math.sqrt(self.head_dim)
         probabilities=torch.softmax(logits.float(),dim=-1)
         self.balance_loss=attention_balance_loss(probabilities) if self.training else probabilities.new_zeros(())
-        if experts not in (2,4) or self.num_heads!=1 or self.value_mode!='raw':
-            raise ValueError('FFT attention requires 2 or 4 raw-value experts and one head')
+        if experts not in (2,3,4) or self.num_heads!=1 or self.value_mode!='raw':
+            raise ValueError('FFT attention requires 2, 3 or 4 raw-value experts and one head')
         weights=probabilities
         selected=torch.ones_like(probabilities,dtype=torch.bool)
         retained_mass=probabilities.sum(-1)

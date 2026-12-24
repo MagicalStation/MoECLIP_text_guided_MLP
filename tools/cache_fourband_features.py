@@ -8,19 +8,23 @@ from torchvision.transforms import functional as TF,InterpolationMode
 from model.clip import create_model
 from dataset.constants import DATA_PATH
 from utils import setup_seed
-from tools.frequency_cache import square_frequency_bands,normalize_clip,extract_tokens,sha256_file,digest,atomic_save,load_cached
+from tools.frequency_cache import THREE_BANDS,three_frequency_bands,square_frequency_bands,normalize_clip,extract_tokens,sha256_file,digest,atomic_save,load_cached
 
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--datasets',nargs='+',choices=['VisA','MVTec'],default=['VisA','MVTec'])
     parser.add_argument('--output',required=True)
-    parser.add_argument('--boundaries',type=float,nargs=3,default=[.05,.10,.20])
+    parser.add_argument('--three-band',action='store_true',help='Build only the three S1/S2 inputs')
+    parser.add_argument('--boundaries',type=float,nargs=3)
     parser.add_argument('--image-size',type=int,default=518)
     parser.add_argument('--batch-size',type=int,default=2)
     parser.add_argument('--limit',type=int,default=0,help='per dataset; zero means complete metadata')
     parser.add_argument('--device',default='cuda')
     parser.add_argument('--layers',type=int,nargs='+',default=[6,12,18,24])
     args=parser.parse_args()
+    if args.three_band and (args.boundaries or args.image_size!=518 or args.layers!=[6,12,18,24]):
+        parser.error('S1/S2 use fixed boundaries, resolution and layers')
+    args.boundaries = args.boundaries or [.05,.10,.20]
     if not 0<args.boundaries[0]<args.boundaries[1]<args.boundaries[2]<.5 or args.image_size%14 or args.batch_size<1 or args.limit<0:parser.error('Invalid boundaries, size, batch or limit')
     args.layers=sorted(set(args.layers));setup_seed(111)
     weights=Path('model/ViT-L-14-336px.pt').resolve()
@@ -34,6 +38,9 @@ def main():
         'capture':'after_block_before_MoE_no_ln_post_no_PAA','seed':111,
         'feature_code_sha256':sha256_file(Path(__file__).with_name('frequency_cache.py')),
         'builder_code_sha256':sha256_file(__file__)}
+    if args.three_band:
+        config.update(schema='frequency_cache_threeband_v1',band_names=THREE_BANDS,
+                      boundaries_cycles_per_pixel=[.05,.10],band_input_offsets=[0,.5,.5])
     config_id=digest(config);output=Path(args.output)/config_id[:16];output.mkdir(parents=True,exist_ok=True)
     manifest=output/'config.json'
     if manifest.exists() and json.loads(manifest.read_text())!=config:raise RuntimeError('Configuration collision')
@@ -55,10 +62,10 @@ def main():
                     image=image.convert('RGB');image=TF.resize(image,[args.image_size,args.image_size],interpolation=InterpolationMode.BICUBIC)
                     images.append(TF.to_tensor(image))
             images=torch.stack(images).to(args.device)
-            views=square_frequency_bands(images,args.boundaries)
+            views=three_frequency_bands(images) if args.three_band else square_frequency_bands(images,args.boundaries)
             all_features={name:extract_tokens(visual,normalize_clip(view),args.layers) for name,view in views.items()}
             for i,item in enumerate(batch):
-                payload={'schema':'frequency_cache_fourband_v2','band_names':['band1','band2','band3','band4'],'config_id':config_id,'dataset':dataset,
+                payload={'schema':config['schema'],'band_names':config['band_names'],'config_id':config_id,'dataset':dataset,
                     'image_path':item['image_path'],'source_sha256':item['source_sha256'],
                     'label':item['label'],'class_name':item['class_name'],'mask_path':item.get('mask_path'),
                     'image_size':args.image_size,'layers':args.layers}
